@@ -20,9 +20,9 @@ def seed_greenplum() -> None:
     seed = """
         INSERT INTO sales
         SELECT g,
-               date '2025-01-01' + (g %% 180),
-               (ARRAY['EMEA','APAC','AMER','LATAM'])[1 + (g %% 4)],
-               (ARRAY['widget','gadget','gizmo','doohickey'])[1 + (g %% 4)],
+               date '2025-01-01' + (g % 180),
+               (ARRAY['EMEA','APAC','AMER','LATAM'])[1 + (g % 4)],
+               (ARRAY['widget','gadget','gizmo','doohickey'])[1 + (g % 4)],
                round((random()*1000)::numeric, 2)
         FROM generate_series(1, 100000) AS g;
     """

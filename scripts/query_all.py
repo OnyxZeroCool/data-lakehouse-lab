@@ -65,16 +65,16 @@ def impala():
 
 # ------------------------------------------------- Iceberg напрямую (pyiceberg)
 def iceberg():
-    section("Iceberg через Hive Metastore + MinIO (pyiceberg, без Spark)")
+    section("Iceberg через Hive Metastore + RustFS (pyiceberg, без Spark)")
     from pyiceberg.catalog import load_catalog
     cat = load_catalog(
         "hive",
         **{
             "type": "hive",
             "uri": "thrift://hive-metastore:9083",
-            "s3.endpoint": os.environ.get("S3_ENDPOINT", "http://minio:9000"),
-            "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID", "minioadmin"),
-            "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY", "minioadmin"),
+            "s3.endpoint": os.environ["S3_ENDPOINT"],
+            "s3.access-key-id": os.environ["AWS_ACCESS_KEY_ID"],
+            "s3.secret-access-key": os.environ["AWS_SECRET_ACCESS_KEY"],
             "s3.path-style-access": "true",
         },
     )

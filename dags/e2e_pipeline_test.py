@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import os
 import pendulum
-from airflow.models.dag import DAG
-from airflow.operators.python import PythonOperator
+from airflow.sdk import DAG
+from airflow.providers.standard.operators.python import PythonOperator
 
 from lib.gp_seed import GP_DSN, seed_greenplum
 from lib.spark_task import spark_submit_task
@@ -46,9 +46,9 @@ def verify_across_engines():
     ch_gp_total = float(ch.query(
         "SELECT round(sum(amount),2) FROM postgresql("
         "'greenplum:5432','gpadmin','sales','gpadmin','gpadmin')").result_rows[0][0])
-    # Iceberg глазами ClickHouse — напрямую из MinIO, мимо метастора
+    # Iceberg глазами ClickHouse — напрямую из RustFS, мимо метастора
     ch_ice_total = float(ch.query(
-        "SELECT round(sum(total_amount),2) FROM icebergS3(minio, "
+        "SELECT round(sum(total_amount),2) FROM icebergS3(lake, "
         "filename='analytics.db/sales_by_region_product')").result_rows[0][0])
 
     print(f"Greenplum={gp_total}  Impala={impala_total}  "

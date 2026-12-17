@@ -10,22 +10,23 @@ from __future__ import annotations
 import os
 import socket
 import pendulum
-from airflow.models.dag import DAG
-from airflow.operators.python import PythonOperator
+from airflow.sdk import DAG
+from airflow.providers.standard.operators.python import PythonOperator
 
 
-def check_minio():
+def check_rustfs():
     import boto3
     s3 = boto3.client(
         "s3",
-        endpoint_url=os.environ.get("S3_ENDPOINT", "http://minio:9000"),
+        endpoint_url=os.environ["S3_ENDPOINT"],
         aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
         aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
         region_name="us-east-1",
     )
     buckets = [b["Name"] for b in s3.list_buckets().get("Buckets", [])]
-    print("MinIO живой, бакеты:", buckets)
-    assert "warehouse" in buckets, "нет бакета warehouse — отработал ли mc-init?"
+    print("RustFS живой, бакеты:", buckets)
+    if os.environ["WAREHOUSE_BUCKET"] not in buckets:
+        raise RuntimeError("Warehouse bucket missing after s3-init")
 
 
 def check_greenplum():
@@ -64,7 +65,7 @@ def check_impala():
 
 
 CHECKS = {
-    "minio": check_minio,
+    "rustfs": check_rustfs,
     "greenplum": check_greenplum,
     "hive_metastore": check_hive_metastore,
     "clickhouse": check_clickhouse,

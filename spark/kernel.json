@@ -1,0 +1,6 @@
+{
+  "argv": ["/opt/spark/bin/spark-submit", "--master", "local[2]", "/opt/spark/lab_kernel.py", "-f", "{connection_file}"],
+  "display_name": "Python 3 · Spark",
+  "language": "python",
+  "interrupt_mode": "message"
+}

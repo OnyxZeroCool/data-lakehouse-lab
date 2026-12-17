@@ -9,81 +9,42 @@
                             Streaming с trigger(availableNow) дочитывает бэклог
                             топика в Iceberg и завершается. Checkpoint на S3 —
                             каждый запуск берёт только новые события.
-3) verify_counts          — инвариант exactly-once: сумма end-offset'ов топика
-                            == count(*) таблицы (Impala, после INVALIDATE).
+3) verify_counts          — каждая подтверждённая пара (partition, offset)
+                            текущей отправки встречается в Iceberg ровно один раз.
 
 Требует профили kafka и impala. Запуск вручную из UI.
 """
 from __future__ import annotations
 
-import json
 import os
-import random
-from datetime import datetime, timedelta
+from contextlib import closing
 
 import pendulum
-from airflow.models.dag import DAG
-from airflow.operators.python import PythonOperator
+from airflow.sdk import DAG
+from airflow.providers.standard.operators.python import PythonOperator
 
 from lib.spark_task import spark_submit_task
 
-KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
-TOPIC = "sales_events"
 BATCH_SIZE = 500
 
 
 def produce_events():
-    from confluent_kafka import Producer
-
-    regions = ["north", "south", "east", "west"]
-    products = ["widget", "gadget", "gizmo", "doohickey"]
-    producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP})
-    base_ts = datetime.now().replace(microsecond=0)
-    for i in range(1, BATCH_SIZE + 1):
-        event = {
-            "id": i,
-            "ts": (base_ts + timedelta(seconds=i)).isoformat(timespec="seconds"),
-            "region": random.choice(regions),
-            "product": random.choice(products),
-            "amount": round(random.uniform(1, 1000), 2),
-        }
-        producer.produce(TOPIC, key=event["region"], value=json.dumps(event))
-        producer.poll(0)
-    producer.flush(30)
-    print(f"[produce_events] отправлено {BATCH_SIZE} событий в {TOPIC}")
+    from scripts.kafka_produce_sales import send_batch
+    return send_batch(BATCH_SIZE)
 
 
-def verify_counts():
-    from confluent_kafka import Consumer, TopicPartition
+def verify_counts(positions):
     from impala.dbapi import connect
-
-    # сколько всего сообщений в топике (сумма end-offset'ов всех партиций)
-    consumer = Consumer({
-        "bootstrap.servers": KAFKA_BOOTSTRAP,
-        "group.id": "verify_counts",
-        "enable.auto.commit": False,
-    })
-    meta = consumer.list_topics(TOPIC, timeout=15)
-    topic_total = 0
-    for p in meta.topics[TOPIC].partitions:
-        _, high = consumer.get_watermark_offsets(TopicPartition(TOPIC, p), timeout=15)
-        topic_total += high
-    consumer.close()
-
+    from scripts.kafka_produce_sales import verify_positions
     conn = connect(host=os.environ.get("IMPALA_HOST", "impalad"), port=21050, auth_mechanism="NOSASL")
-    cur = conn.cursor()
-    cur.execute("INVALIDATE METADATA analytics.sales_events")
-    cur.execute("SELECT count(*) FROM analytics.sales_events")
-    table_total = cur.fetchone()[0]
-    cur.close()
-    conn.close()
-
-    print(f"[verify_counts] topic={topic_total}, iceberg(impala)={table_total}")
-    assert table_total == topic_total, f"расхождение: топик {topic_total} != таблица {table_total}"
+    with closing(conn), closing(conn.cursor()) as cur:
+        cur.execute("INVALIDATE METADATA analytics.sales_events")
+        verify_positions(cur, positions, BATCH_SIZE)
 
 
 with DAG(
     dag_id="kafka_pipeline",
+    max_active_runs=1,
     schedule=None,                       # запуск вручную из UI
     start_date=pendulum.datetime(2025, 1, 1, tz="UTC"),
     catchup=False,
@@ -93,6 +54,7 @@ with DAG(
     t1 = PythonOperator(
         task_id="produce_events",
         python_callable=produce_events,
+        show_return_value_in_logs=False,
     )
 
     t2 = spark_submit_task("spark_kafka_to_iceberg", "kafka_to_iceberg.py", packages="kafka")
@@ -100,6 +62,7 @@ with DAG(
     t3 = PythonOperator(
         task_id="verify_counts",
         python_callable=verify_counts,
+        op_kwargs={"positions": t1.output},
     )
 
     t1 >> t2 >> t3

@@ -1,5 +1,5 @@
 """
-PySpark ETL: Greenplum (sales) → Iceberg-таблица в MinIO через Hive Metastore.
+PySpark ETL: Greenplum (sales) → Iceberg-таблица в RustFS через Hive Metastore.
 
 Самодостаточен: все нужные Spark-конфиги заданы в коде, поэтому работает
 и при запуске внутри контейнера spark-iceberg, и при spark-submit из Airflow.
@@ -39,7 +39,7 @@ df = (
 )
 print(f"[gp_to_iceberg] прочитано строк из Greenplum.sales: {df.count()}")
 
-# 2) Пишем агрегат как Iceberg-таблицу в MinIO, регистрируем в Hive Metastore
+# 2) Пишем агрегат как Iceberg-таблицу в RustFS, регистрируем в Hive Metastore
 spark.sql("CREATE DATABASE IF NOT EXISTS hive.analytics")
 
 agg = df.groupBy("region", "product").sum("amount").withColumnRenamed("sum(amount)", "total_amount")

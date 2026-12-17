@@ -1,11 +1,11 @@
 # ============================================================================
 # datastack — портабельный data-lakehouse для локальной разработки/обучения
 #
-#   Ядро (всегда):     minio, mc-init, metastore-db, hive-metastore,
+#   Ядро (всегда):     rustfs, s3-init, hive-metastore,
 #                      spark-iceberg, greenplum
 #   Профиль clickhouse: clickhouse
 #   Профиль impala:     impala-statestore, impala-catalog, impalad
-#   Профиль airflow:    airflow-db, airflow-init, airflow-webserver, airflow-scheduler
+#   Профиль airflow:    airflow-db, airflow-init, airflow-api, airflow-dag-processor, airflow-scheduler
 #   Профиль kafka:      kafka, kafka-ui
 #   Профиль nifi:       nifi
 #   Профиль superset:   superset-init, superset
@@ -20,24 +20,37 @@
 
 x-platform: &platform ${PLATFORM:-linux/amd64}
 
+# Параметры сервиса и клиентов берутся из одного .env.
+x-s3: &s3
+  S3_ENDPOINT: ${S3_ENDPOINT:?Copy .env.example to .env}
+  WAREHOUSE_BUCKET: ${WAREHOUSE_BUCKET:?Copy .env.example to .env}
+  AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?Copy .env.example to .env}
+  AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?Copy .env.example to .env}
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+
 # Общие настройки для всех Airflow-сервисов
 x-airflow-common: &airflow-common
   build: ./airflow                 # apache/airflow + JRE + клиенты движков (см. airflow/Dockerfile)
-  image: datastack-airflow:local
+  image: ${COMPOSE_PROJECT_NAME:-datastack}-airflow:local
+  pull_policy: never
   platform: *platform
   profiles: ["airflow", "full"]
   networks: [datastack]
   environment: &airflow-env
+    PYTHONPATH: /opt/airflow
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_PG_USER:-airflow}:${AIRFLOW_PG_PASSWORD:-airflow}@airflow-db:5432/${AIRFLOW_PG_DB:-airflow}
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
-    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
-    # адреса движков и креды — DAG'ам как env
-    AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
-    AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
-    AWS_REGION: us-east-1
-    S3_ENDPOINT: http://minio:9000
+    <<: *s3
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Missing Airflow JWT setting}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_JWT_SECRET}
+    AIRFLOW__CORE__PARALLELISM: "4"
+    AIRFLOW__SCHEDULER__PARSING_PROCESSES: "2"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
     GP_DSN: postgresql://${GP_USER:-gpadmin}:${GP_PASSWORD:-gpadmin}@greenplum:5432/${GP_DB:-gpadmin}
     CLICKHOUSE_HOST: clickhouse
     CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
@@ -46,23 +59,29 @@ x-airflow-common: &airflow-common
     HMS_HOST: hive-metastore
   user: "${AIRFLOW_UID:-50000}:0"
   volumes:
-    - ./dags:/opt/airflow/dags
-    - ./jobs:/opt/airflow/jobs
-    - ./logs:/opt/airflow/logs
+    - ./dags:/opt/airflow/dags:ro
+    - ./jobs:/opt/airflow/jobs:ro
+    - ./ddl:/opt/airflow/ddl:ro
+    - ./scripts:/opt/airflow/scripts:ro
+    - airflow-logs:/opt/airflow/logs
   depends_on:
     airflow-db:
       condition: service_healthy
 
 networks:
   datastack:
-    name: datastack
+    name: ${COMPOSE_PROJECT_NAME:-datastack}
 
 volumes:
-  minio-data:
+  rustfs-data:
+  hms-config:
+  impala-config:
+  clickhouse-config:
   hms-data:
   greenplum-data:
   clickhouse-data:
   airflow-db-data:
+  airflow-logs:
   spark-events:
   kafka-data:
   superset-data:
@@ -75,41 +94,44 @@ volumes:
 
 services:
 
-  # ---------------------------------------------------------------- MinIO (S3)
-  minio:
-    image: minio/minio:${MINIO_TAG:-latest}
+  rustfs:
+    image: rustfs/rustfs:${RUSTFS_TAG:-1.0.7}
     platform: *platform
-    command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
     ports:
-      - "${MINIO_API_PORT:-9000}:9000"
-      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "127.0.0.1:${S3_API_PORT:-9000}:9000"
+      - "127.0.0.1:${S3_CONSOLE_PORT:-9001}:9001"
     volumes:
-      - minio-data:/data
+      - rustfs-data:/data
     networks: [datastack]
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 10s
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9000/health/ready"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
 
-  # Одноразовый сервис: создаёт бакет warehouse и выходит
-  mc-init:
-    image: minio/mc:latest
+  s3-init:
+    build: ./init/s3
+    image: ${COMPOSE_PROJECT_NAME:-datastack}-s3-init:local
+    pull_policy: never
     platform: *platform
     depends_on:
-      minio:
+      rustfs:
         condition: service_healthy
-    entrypoint: ["/bin/sh", "/scripts/create-buckets.sh"]
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
-      WAREHOUSE_BUCKET: ${WAREHOUSE_BUCKET:-warehouse}
+    environment: *s3
     volumes:
-      - ./init/minio:/scripts:ro
+      - ./conf/hms-cdp:/templates/hms-cdp:ro
+      - ./conf/impala:/templates/impala:ro
+      - ./conf/clickhouse/config.d:/templates/clickhouse/config.d:ro
+      - clickhouse-config:/generated/clickhouse/config.d
+      - hms-config:/generated/hms-cdp
+      - impala-config:/generated/impala
     networks: [datastack]
     restart: "no"
 
@@ -123,7 +145,7 @@ services:
     image: apache/impala:${IMPALA_TAG:-4.4.1}-impala_quickstart_hms
     platform: *platform
     depends_on:
-      mc-init:
+      s3-init:
         condition: service_completed_successfully
     command: ["hms"]
     environment:
@@ -137,9 +159,9 @@ services:
       # будет root-owned и create_database упадёт.
       - hms-data:/var/lib/hive
       - hms-data:/user/hive/warehouse
-      - ./conf/hms-cdp:/opt/hive/conf:ro
+      - hms-config:/opt/hive/conf:ro
     ports:
-      - "${HMS_PORT:-9083}:9083"
+      - "127.0.0.1:${HMS_PORT:-9083}:9083"
     networks: [datastack]
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/localhost/9083'"]
@@ -152,59 +174,35 @@ services:
   spark-iceberg:
     # тег кодирует версии: Spark 3.5.5 + Iceberg 1.8.1 — от них зависят
     # --packages в dags/lib/spark_task.py и ноутбуке 07
-    image: tabulario/spark-iceberg:${SPARK_ICEBERG_TAG:-3.5.5_1.8.1}
+    build:
+      context: ./spark
+      args:
+        NOTEBOOK_UID: ${NOTEBOOK_UID:-1000}
+        NOTEBOOK_GID: ${NOTEBOOK_GID:-1000}
+        SPARK_ICEBERG_TAG: ${SPARK_ICEBERG_TAG:-3.5.5_1.8.1}
+    image: ${COMPOSE_PROJECT_NAME:-datastack}-spark:local
+    pull_policy: never
     platform: *platform
     depends_on:
       hive-metastore:
-        condition: service_started
-      mc-init:
+        condition: service_healthy
+      s3-init:
         condition: service_completed_successfully
-    environment:
-      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
-      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
-      AWS_REGION: us-east-1
+    environment: *s3
     ports:
-      - "${SPARK_MASTER_UI_PORT:-8080}:8080"   # Spark Master UI
-      - "${SPARK_APP_UI_PORT:-4040}:4040"      # Spark Application UI (во время job)
-      - "${SPARK_HISTORY_PORT:-18080}:18080"   # Spark History Server
-      - "${JUPYTER_PORT:-8888}:8888"           # Jupyter
+      - "127.0.0.1:${SPARK_MASTER_UI_PORT:-8080}:8080"   # Spark Master UI
+      - "127.0.0.1:${SPARK_APP_UI_PORT:-4040}:4040"      # Spark Application UI (во время job)
+      - "127.0.0.1:${SPARK_HISTORY_PORT:-18080}:18080"   # Spark History Server
+      - "127.0.0.1:${JUPYTER_PORT:-8888}:8888"           # Jupyter
     volumes:
-      - ./conf/spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
-      # s3a-коннектор (в образе только iceberg-aws-bundle для S3FileIO, hadoop-aws нет)
-      - ./conf/spark/jars/hadoop-aws-3.3.4.jar:/opt/spark/jars/hadoop-aws-3.3.4.jar:ro
-      - ./conf/spark/jars/aws-java-sdk-bundle-1.12.262.jar:/opt/spark/jars/aws-java-sdk-bundle-1.12.262.jar:ro
-      # postgres JDBC — чтобы джоба читала Greenplum (тот же jar, что у HMS)
-      - ./conf/hive/lib/postgresql-42.7.3.jar:/opt/spark/jars/postgresql-42.7.3.jar:ro
+      - ./conf/spark/spark-defaults.conf:/templates/spark-defaults.conf:ro
+      # Драйверы JDBC и S3A добавляет spark/Dockerfile.
       - ./notebooks:/home/iceberg/notebooks/notebooks
-      - ./jobs:/home/iceberg/jobs
+      - ./jobs:/home/iceberg/jobs:ro
       - spark-events:/home/iceberg/spark-events
     networks: [datastack]
 
-  # Отдельный Spark-worker — раскомментируй при 16+ ГБ для Docker VM.
-  # Без него master в spark-iceberg исполняет джобы сам (локальные executor'ы) —
-  # для учёбы хватает; worker даёт честную картину «кластера» в Spark Master UI
-  # и параллелизм между джобами. Entrypoint задан явно: дефолтный entrypoint
-  # образа поднял бы ВТОРОЙ master + jupyter, а не worker.
-  # spark-worker:
-  #   image: tabulario/spark-iceberg:${SPARK_ICEBERG_TAG:-3.5.5_1.8.1}
-  #   platform: *platform
-  #   depends_on:
-  #     spark-iceberg:
-  #       condition: service_started
-  #   entrypoint: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-iceberg:7077"]
-  #   environment:
-  #     AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
-  #     AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
-  #     AWS_REGION: us-east-1
-  #     SPARK_WORKER_MEMORY: 2g
-  #     SPARK_WORKER_CORES: 2
-  #   volumes:
-  #     - ./conf/spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
-  #     - ./conf/spark/jars/hadoop-aws-3.3.4.jar:/opt/spark/jars/hadoop-aws-3.3.4.jar:ro
-  #     - ./conf/spark/jars/aws-java-sdk-bundle-1.12.262.jar:/opt/spark/jars/aws-java-sdk-bundle-1.12.262.jar:ro
-  #     - ./conf/hive/lib/postgresql-42.7.3.jar:/opt/spark/jars/postgresql-42.7.3.jar:ro
-  #     - ./jobs:/home/iceberg/jobs
-  #   networks: [datastack]
+  # Образ Spark уже запускает master и worker.
 
   # ------------------------------------------- Greenplum (MPP, вместо Teradata)
   greenplum:
@@ -214,7 +212,7 @@ services:
       # образ andruche/greenplum инициализирует кластер с gpadmin/gpadmin
       POSTGRES_PASSWORD: ${GP_PASSWORD:-gpadmin}
     ports:
-      - "${GP_PORT:-5432}:5432"
+      - "127.0.0.1:${GP_PORT:-5432}:5432"
     volumes:
       - greenplum-data:/data
       - ./init/greenplum:/init:ro
@@ -232,18 +230,22 @@ services:
     image: clickhouse/clickhouse-server:${CLICKHOUSE_TAG:-25.3}
     platform: *platform
     profiles: ["clickhouse", "full"]
+    depends_on:
+      s3-init:
+        condition: service_completed_successfully
     environment:
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     ports:
-      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
-      - "${CLICKHOUSE_NATIVE_PORT:-9100}:9000"   # native сдвинут: 9000 занят MinIO
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "127.0.0.1:${CLICKHOUSE_NATIVE_PORT:-9100}:9000"   # native сдвинут: 9000 занят RustFS
     ulimits:
       nofile: { soft: 262144, hard: 262144 }
     volumes:
+      - ./ddl:/ddl:ro
       - clickhouse-data:/var/lib/clickhouse
-      - ./conf/clickhouse/config.d:/etc/clickhouse-server/config.d:ro
+      - clickhouse-config:/etc/clickhouse-server/config.d:ro
       # один файл, не весь users.d: туда же пишет entrypoint образа
       - ./conf/clickhouse/users.d/nc-access.xml:/etc/clickhouse-server/users.d/nc-access.xml:ro
     networks: [datastack]
@@ -271,7 +273,7 @@ services:
       impala-statestore:
         condition: service_started
       hive-metastore:
-        condition: service_started
+        condition: service_healthy
     # event-polling включён (=1, как в апстримном quickstart): CDP-HMS отдаёт
     # hive.metastore.dml.events=true, и catalogd сам подхватывает DDL/DML от
     # Spark. INVALIDATE METADATA остаётся безвредной страховкой в ноутбуках/DAG.
@@ -280,8 +282,7 @@ services:
       -state_store_host=impala-statestore
       -hms_event_polling_interval_s=1
     volumes:
-      - ./conf/impala/core-site.xml:/opt/impala/conf/core-site.xml:ro
-      - ./conf/impala/hive-site.xml:/opt/impala/conf/hive-site.xml:ro
+      - impala-config:/opt/impala/conf:ro
     networks: [datastack]
 
   impalad:
@@ -299,33 +300,33 @@ services:
       -catalog_service_host=impala-catalog
       -mem_limit=4gb
     ports:
-      - "${IMPALA_HS2_PORT:-21050}:21050"
-      - "${IMPALA_WEBUI_PORT:-25000}:25000"
+      - "127.0.0.1:${IMPALA_HS2_PORT:-21050}:21050"
+      - "127.0.0.1:${IMPALA_WEBUI_PORT:-25000}:25000"
     volumes:
-      - ./conf/impala/core-site.xml:/opt/impala/conf/core-site.xml:ro
-      - ./conf/impala/hive-site.xml:/opt/impala/conf/hive-site.xml:ro
+      - impala-config:/opt/impala/conf:ro
     networks: [datastack]
 
   # ------------------------------------------------ Python sandbox (профиль python)
   # Образ со всеми клиентами движков. Точка входа: `make py` / `make py-run`.
   python:
     build: ./python
-    image: datastack-python:local
+    image: ${COMPOSE_PROJECT_NAME:-datastack}-python:local
+    pull_policy: never
     platform: *platform
     profiles: ["python", "full"]
     environment:
+      NIFI_URL: https://nifi:8443
+      NIFI_USER: ${NIFI_USER:-nifi}
+      NIFI_PASSWORD: ${NIFI_PASSWORD:?Copy .env.example to .env}
+      <<: *s3
       GP_DSN: postgresql://${GP_USER:-gpadmin}:${GP_PASSWORD:-gpadmin}@greenplum:5432/${GP_DB:-gpadmin}
       CLICKHOUSE_HOST: clickhouse
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse}
       IMPALA_HOST: impalad
-      S3_ENDPOINT: http://minio:9000
-      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
-      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
-      AWS_REGION: us-east-1
     volumes:
-      - ./scripts:/work/scripts
-      - ./jobs:/work/jobs
+      - ./scripts:/work/scripts:ro
+      - ./jobs:/work/jobs:ro
     command: ["sleep", "infinity"]
     networks: [datastack]
 
@@ -355,7 +356,7 @@ services:
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_HEAP_OPTS: -Xmx512m -Xms256m
     ports:
-      - "${KAFKA_HOST_PORT:-29092}:29092"
+      - "127.0.0.1:${KAFKA_HOST_PORT:-29092}:29092"
     volumes:
       - kafka-data:/var/lib/kafka/data
     networks: [datastack]
@@ -368,7 +369,7 @@ services:
 
   # Web-UI для Kafka: топики, сообщения, consumer-группы
   kafka-ui:
-    image: ghcr.io/kafbat/kafka-ui:${KAFKA_UI_TAG:-latest}
+    image: ghcr.io/kafbat/kafka-ui:${KAFKA_UI_TAG:-v1.5.1}
     platform: *platform
     profiles: ["kafka", "full"]
     depends_on:
@@ -379,14 +380,14 @@ services:
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
       JAVA_OPTS: -Xmx256m
     ports:
-      - "${KAFKA_UI_PORT:-8082}:8080"
+      - "127.0.0.1:${KAFKA_UI_PORT:-8082}:8080"
     networks: [datastack]
 
   # ------------------------------------------------------- NiFi (профиль nifi)
   # Визуальный data-flow. UI только по HTTPS (self-signed) — браузер ругнётся,
   # это нормально. Логин/пароль из .env (пароль минимум 12 символов — иначе
   # NiFi молча сгенерирует свой и в UI не пустит).
-  # ⚠️ Тяжёлый: ~1.3 ГБ RAM и несколько минут на старт под Rosetta.
+  # ⚠️ Тяжёлый: ~1.3 ГБ RAM и несколько минут на старт при ограниченных ресурсах.
   nifi:
     image: apache/nifi:${NIFI_TAG:-2.9.0}
     platform: *platform
@@ -394,12 +395,13 @@ services:
     environment:
       SINGLE_USER_CREDENTIALS_USERNAME: ${NIFI_USER:-nifi}
       SINGLE_USER_CREDENTIALS_PASSWORD: ${NIFI_PASSWORD:-nifinifinifi}
+      <<: *s3
       NIFI_WEB_HTTPS_PORT: "8443"
-      NIFI_WEB_PROXY_HOST: localhost:${NIFI_PORT:-8443}
+      NIFI_WEB_PROXY_HOST: "localhost:${NIFI_PORT:-8443},nifi:8443"
       NIFI_JVM_HEAP_INIT: 1g
       NIFI_JVM_HEAP_MAX: 1g
     ports:
-      - "${NIFI_PORT:-8443}:8443"
+      - "127.0.0.1:${NIFI_PORT:-8443}:8443"
     volumes:
       - nifi-conf:/opt/nifi/nifi-current/conf
       - nifi-state:/opt/nifi/nifi-current/state
@@ -409,7 +411,8 @@ services:
       - nifi-provenance:/opt/nifi/nifi-current/provenance_repository
     networks: [datastack]
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/localhost/8443'"]
+      # Jetty открывает сокет до готовности HTTPS и пользовательского интерфейса.
+      test: ["CMD", "curl", "--fail", "--silent", "--insecure", "--max-time", "4", "--output", "/dev/null", "https://nifi:8443/nifi/"]
       interval: 30s
       timeout: 5s
       retries: 20
@@ -420,33 +423,30 @@ services:
   # стенда лишняя). Драйверы CH/GP добавлены в superset/Dockerfile.
   superset-init:
     build: ./superset
-    image: datastack-superset:local
+    image: ${COMPOSE_PROJECT_NAME:-datastack}-superset:local
+    pull_policy: never
     platform: *platform
     profiles: ["superset", "full"]
     environment:
       SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-datastack-not-a-secret}
-    entrypoint: /bin/bash
-    command:
-      - -c
-      - |
-        superset db upgrade
-        superset fab create-admin \
-          --username "${SUPERSET_ADMIN_USER:-admin}" \
-          --password "${SUPERSET_ADMIN_PASSWORD:-admin}" \
-          --firstname admin --lastname admin --email admin@example.com || true
-        superset init
-        superset set-database-uri -d ClickHouse \
-          -u "clickhousedb://${CLICKHOUSE_USER:-default}:${CLICKHOUSE_PASSWORD:-clickhouse}@clickhouse:8123/default" || true
-        superset set-database-uri -d Greenplum \
-          -u "postgresql://${GP_USER:-gpadmin}:${GP_PASSWORD:-gpadmin}@greenplum:5432/${GP_DB:-gpadmin}" || true
+      ADMIN_USER: ${SUPERSET_ADMIN_USER}
+      ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD}
+      GP_USER: ${GP_USER}
+      GP_PASSWORD: ${GP_PASSWORD}
+      GP_DB: ${GP_DB}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    entrypoint: ["/bin/bash", "/init-superset.sh"]
     volumes:
       - superset-data:/app/superset_home
+      - ./superset/init.sh:/init-superset.sh:ro
     networks: [datastack]
     restart: "no"
 
   superset:
     build: ./superset
-    image: datastack-superset:local
+    image: ${COMPOSE_PROJECT_NAME:-datastack}-superset:local
+    pull_policy: never
     platform: *platform
     profiles: ["superset", "full"]
     depends_on:
@@ -455,7 +455,7 @@ services:
     environment:
       SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-datastack-not-a-secret}
     ports:
-      - "${SUPERSET_PORT:-8089}:8088"
+      - "127.0.0.1:${SUPERSET_PORT:-8089}:8088"
     volumes:
       - superset-data:/app/superset_home
     networks: [datastack]
@@ -487,42 +487,51 @@ services:
   # Одноразовый: миграция БД + создание admin-пользователя + пулы
   airflow-init:
     <<: *airflow-common
-    entrypoint: /bin/bash
-    command:
-      - -c
-      - |
-        airflow db migrate
-        airflow users create \
-          --username "${AIRFLOW_ADMIN_USER:-airflow}" \
-          --password "${AIRFLOW_ADMIN_PASSWORD:-airflow}" \
-          --firstname admin --lastname admin --role Admin \
-          --email admin@example.com || true
-        # один spark-submit за раз: параллельные spark-джобы на этой машине = OOM
-        airflow pools set spark_pool 1 "single spark-submit at a time" || true
+    environment:
+      <<: *airflow-env
+      ADMIN_USER: ${AIRFLOW_ADMIN_USER}
+      ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+    entrypoint: ["/bin/bash", "/init-airflow.sh"]
+    volumes:
+      - ./airflow/init.sh:/init-airflow.sh:ro
+      - airflow-logs:/opt/airflow/logs
     restart: "no"
 
-  airflow-webserver:
+  airflow-api:
     <<: *airflow-common
-    command: webserver
+    command: api-server
+    environment:
+      <<: *airflow-env
+      AIRFLOW__API__WORKERS: "1"
     ports:
-      - "${AIRFLOW_WEB_PORT:-8081}:8080"
-    depends_on:
+      - "127.0.0.1:${AIRFLOW_WEB_PORT:-8081}:8080"
+    depends_on: &airflow-deps
       airflow-db:
         condition: service_healthy
       airflow-init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
-      interval: 30s
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 15s
       timeout: 10s
-      retries: 5
-      start_period: 60s
+      retries: 12
+      start_period: 90s
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    depends_on: *airflow-deps
 
   airflow-scheduler:
     <<: *airflow-common
     command: scheduler
     depends_on:
-      airflow-db:
+      <<: *airflow-deps
+      airflow-api:
         condition: service_healthy
-      airflow-init:
-        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 90s

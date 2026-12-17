@@ -1,14 +1,13 @@
 """
-PySpark Structured Streaming: Kafka (sales_events) → Iceberg-таблица в MinIO.
+PySpark Structured Streaming: Kafka (sales_events) → Iceberg-таблица в RustFS.
 
 Триггер availableNow: джоба дочитывает весь накопившийся бэклог топика и
 завершается — удобно для запуска из Airflow и ноутбуков (микробатч-режим
 «стриминг по расписанию»). Прогресс хранится в checkpoint'е на S3, поэтому
-повторный запуск читает только новые события — exactly-once в Iceberg.
+повторный запуск продолжает с сохранённых позиций.
 
 Запуск (внутри контейнера spark-iceberg):
     docker compose exec spark-iceberg spark-submit \
-        --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.5 \
         /home/iceberg/jobs/kafka_to_iceberg.py
 
 Версия пакета spark-sql-kafka должна совпадать с версией Spark в образе
@@ -28,7 +27,7 @@ from lib.session import get_spark
 KAFKA_BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
 TOPIC = os.environ.get("KAFKA_TOPIC", "sales_events")
 TABLE = "hive.analytics.sales_events"
-CHECKPOINT = "s3a://warehouse/_checkpoints/sales_events"
+CHECKPOINT = f"s3a://{os.environ['WAREHOUSE_BUCKET']}/_checkpoints/sales_events"
 
 spark = get_spark("kafka_to_iceberg")
 

@@ -17,33 +17,31 @@
 - retries ..................... flaky_step падает на 1-й попытке и проходит на 2-й
 - trigger_rule ................ done живёт после ЛЮБОЙ из веток (none_failed_min_one_success)
 
-Нужны Greenplum (с данными: make gp-init) и MinIO. Spark не нужен — DAG лёгкий.
+Нужны Greenplum (с данными: make gp-init) и RustFS. Spark не нужен — DAG лёгкий.
 """
 from __future__ import annotations
 
 import os
 import pendulum
-from airflow.decorators import dag, task
-from airflow.operators.empty import EmptyOperator
-from airflow.sensors.python import PythonSensor
-from airflow.utils.task_group import TaskGroup
-from airflow.utils.trigger_rule import TriggerRule
+from airflow.sdk import TaskGroup, TriggerRule, dag, task
+from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.providers.standard.sensors.python import PythonSensor
 
 GP_DSN = os.environ.get("GP_DSN", "postgresql://gpadmin:gpadmin@greenplum:5432/gpadmin")
 
 
-def _iceberg_table_in_minio() -> bool:
-    """Poke-функция сенсора: появилась ли Iceberg-таблица в MinIO."""
+def _iceberg_table_in_rustfs() -> bool:
+    """Poke-функция сенсора: появилась ли Iceberg-таблица в RustFS."""
     import boto3
     s3 = boto3.client(
         "s3",
-        endpoint_url=os.environ.get("S3_ENDPOINT", "http://minio:9000"),
+        endpoint_url=os.environ["S3_ENDPOINT"],
         aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
         aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
         region_name="us-east-1",
     )
     resp = s3.list_objects_v2(
-        Bucket="warehouse", Prefix="analytics.db/sales_by_region_product/", MaxKeys=1)
+        Bucket=os.environ["WAREHOUSE_BUCKET"], Prefix="analytics.db/sales_by_region_product/", MaxKeys=1)
     return resp.get("KeyCount", 0) > 0
 
 
@@ -63,7 +61,7 @@ def airflow_patterns():
     # --- Сенсор: ждём внешнее условие, не занимая воркера (mode='reschedule') ---
     wait_for_table = PythonSensor(
         task_id="wait_for_table",
-        python_callable=_iceberg_table_in_minio,
+        python_callable=_iceberg_table_in_rustfs,
         poke_interval=15,
         timeout=300,
         mode="reschedule",
@@ -102,7 +100,7 @@ def airflow_patterns():
     # --- Retries: первая попытка падает, вторая проходит. В UI видно обе. ---
     @task
     def flaky_step(grand_total: float) -> float:
-        from airflow.operators.python import get_current_context
+        from airflow.sdk import get_current_context
         ti = get_current_context()["ti"]
         if ti.try_number < 2:
             raise RuntimeError("Эмуляция сбоя: упадём, retry через 10 секунд всё починит")

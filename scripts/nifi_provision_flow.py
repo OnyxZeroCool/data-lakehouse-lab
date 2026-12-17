@@ -1,41 +1,46 @@
 """
-Собирает в NiFi демо-flow «Kafka → MinIO» через REST API (NiFi 2.x).
+Собирает в NiFi демо-flow «Kafka → RustFS» через REST API (NiFi 2.x).
 
     ConsumeKafka (топик sales_events) → MergeContent (пачки по 100)
-        → PutS3Object (s3://warehouse/nifi-landing/)
+        → PutS3Object (s3://<WAREHOUSE_BUCKET>/nifi-landing/)
 
-Запуск с хоста (нужен только requests):
-    python3 scripts/nifi_provision_flow.py
+В профилях nifi, kafka и python:
+    docker compose exec python python scripts/nifi_provision_flow.py
 
-Идемпотентен: если process group `kafka_to_minio` уже существует — выходит.
+Повторный запуск проверяет существующую группу, настройки S3 и маршруты.
 Адрес/креды берёт из env (NIFI_URL, NIFI_USER, NIFI_PASSWORD) или дефолты .env.
-Тот же flow лежит экспортом в flows/nifi/kafka_to_minio.json — его можно
+Тот же flow лежит экспортом в flows/nifi/kafka_to_rustfs.json — его можно
 импортировать в UI руками, без скрипта.
 """
 import os
+import time
 import sys
 
 import requests
 import urllib3
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
 NIFI_URL = os.environ.get("NIFI_URL", "https://localhost:8443")
 NIFI_USER = os.environ.get("NIFI_USER", "nifi")
 NIFI_PASSWORD = os.environ.get("NIFI_PASSWORD", "nifinifinifi")
 API = f"{NIFI_URL}/nifi-api"
-FLOW_NAME = "kafka_to_minio"
+FLOW_NAME = "kafka_to_rustfs"
 
-# адреса изнутри docker-сети: NiFi ходит в kafka и minio по именам сервисов
+# адреса изнутри docker-сети: NiFi ходит в kafka и rustfs по именам сервисов
 KAFKA_BOOTSTRAP = "kafka:9092"
 TOPIC = "sales_events"
-S3_ENDPOINT = "http://minio:9000"
-BUCKET = "warehouse"
-S3_KEY = os.environ.get("MINIO_ROOT_USER", "minioadmin")
-S3_SECRET = os.environ.get("MINIO_ROOT_PASSWORD", "minioadmin")
+# NiFi resolves these expressions inside its own container, including after restart.
+S3_ENDPOINT = "${S3_ENDPOINT}"
+BUCKET = "${WAREHOUSE_BUCKET}"
 
 session = requests.Session()
-session.verify = False
+# Самоподписанный сертификат только у встроенного сервиса учебного стенда.
+if not NIFI_URL.startswith("https://"):
+    raise ValueError("NiFi requires HTTPS")
+if NIFI_URL in {"https://localhost:8443", "https://nifi:8443"} and not os.getenv("NIFI_CA_BUNDLE"):
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    session.verify = False
+else:
+    session.verify = os.getenv("NIFI_CA_BUNDLE") or True
 
 
 def login() -> None:
@@ -82,18 +87,65 @@ def connect(pg: str, src: dict, dst: dict, relationship: str) -> None:
             "source": {"id": src["id"], "groupId": pg, "type": "PROCESSOR"},
             "destination": {"id": dst["id"], "groupId": pg, "type": "PROCESSOR"},
             "selectedRelationships": [relationship],
+            "bends": [{"x": 460, "y": 510}, {"x": 460, "y": 590}] if src == dst else [],
         },
     })
 
 
+def get(path: str) -> dict:
+    response = session.get(f"{API}{path}", timeout=30)
+    response.raise_for_status()
+    return response.json()
+
+
+def routes_match(flow):
+    names = {p["id"]: p["component"]["name"] for p in flow["processors"]}
+    if len(names) != 3 or len(flow["connections"]) != 3:
+        return False
+    actual = set()
+    for link in flow["connections"]:
+        c = link["component"]
+        actual.add((names.get(c["source"]["id"]), names.get(c["destination"]["id"]),
+                    tuple(sorted(c["selectedRelationships"]))))
+    return actual == {
+        ("ConsumeKafka sales_events", "MergeContent 100", ("success",)),
+        ("MergeContent 100", "PutS3Object nifi-landing", ("merged",)),
+        ("PutS3Object nifi-landing", "PutS3Object nifi-landing", ("failure",)),
+    }
+
+
+def verify_flow(pg: str) -> None:
+    deadline = time.monotonic() + 45
+    while True:
+        flow = get(f"/flow/process-groups/{pg}")["processGroupFlow"]["flow"]
+        processors = {p["component"]["name"]: p["component"] for p in flow["processors"]}
+        services = {s["component"]["name"]: s["component"]
+                    for s in get(f"/flow/process-groups/{pg}/controller-services")["controllerServices"]}
+        dest = processors.get("PutS3Object nifi-landing", {}).get("config", {}).get("properties", {})
+        aws = services.get("rustfs-creds", {})
+        if (set(processors) != {"ConsumeKafka sales_events", "MergeContent 100", "PutS3Object nifi-landing"}
+                or not routes_match(flow) or "kafka-datastack" not in services
+                or aws.get("properties", {}).get("Use Default Credentials") != "true"
+                or dest.get("AWS Credentials Provider Service") != aws.get("id")
+                or dest.get("Bucket") != BUCKET or dest.get("Endpoint Override URL") != S3_ENDPOINT):
+            raise RuntimeError("Incomplete or outdated NiFi group. Inspect the group and queues in the UI before recovery.")
+        if (all(p["state"] == "RUNNING" and p.get("validationStatus") == "VALID" for p in processors.values())
+                and all(s["state"] == "ENABLED" for s in services.values())):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("NiFi group is not ready. Check processors and controller services.")
+        time.sleep(2)
+
+
 def main() -> None:
     login()
-    root = session.get(f"{API}/flow/process-groups/root", timeout=30).json()["processGroupFlow"]["id"]
+    root = get("/flow/process-groups/root")["processGroupFlow"]["id"]
 
-    existing = session.get(f"{API}/process-groups/{root}/process-groups", timeout=30).json()["processGroups"]
+    existing = get(f"/process-groups/{root}/process-groups")["processGroups"]
     for p in existing:
         if p["component"]["name"] == FLOW_NAME:
-            print(f"flow «{FLOW_NAME}» уже существует ({p['id']}) — выходим")
+            verify_flow(p["id"])
+            print(f"Группа {FLOW_NAME} уже запущена и проверена")
             return
 
     pg = post(f"/process-groups/{root}/process-groups", {
@@ -118,12 +170,12 @@ def main() -> None:
         "revision": {"version": 0},
         "component": {"type": "org.apache.nifi.processors.aws.credentials.provider.service."
                               "AWSCredentialsProviderControllerService",
-                      "name": "minio-creds"},
+                      "name": "rustfs-creds"},
     })
     put(f"/controller-services/{aws_cs['id']}", {
         "revision": aws_cs["revision"],
         "component": {"id": aws_cs["id"],
-                      "properties": {"Access Key ID": S3_KEY, "Secret Access Key": S3_SECRET}},
+                      "properties": {"Use Default Credentials": "true"}},
     })
 
     for cs_id in (kafka_cs["id"], aws_cs["id"]):
@@ -168,15 +220,17 @@ def main() -> None:
             "Endpoint Override URL": S3_ENDPOINT,
             "Use Path Style Access": "true",
         },
-        auto_terminate=["success", "failure"],
+        auto_terminate=["success"],
     )
 
     connect(pg, consume, merge, "success")
     connect(pg, merge, puts3, "merged")
+    connect(pg, puts3, puts3, "failure")
     print("процессоры и связи созданы")
 
     put(f"/flow/process-groups/{pg}", {"id": pg, "state": "RUNNING"})
-    print(f"flow «{FLOW_NAME}» запущен. UI: {NIFI_URL}/nifi, файлы: s3://{BUCKET}/nifi-landing/")
+    verify_flow(pg)
+    print(f"Группа {FLOW_NAME} запущена. Проверьте объекты в nifi-landing/")
 
 
 if __name__ == "__main__":

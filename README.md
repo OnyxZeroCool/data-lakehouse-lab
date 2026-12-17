@@ -1,333 +1,268 @@
-# data-lakehouse-lab
+# Datastack
 
-Локальный лейкхаус, который поднимается одной командой и не требует ничего, кроме Docker. Внутри: MinIO (S3), Hive Metastore, Spark с Iceberg, Greenplum (MPP), ClickHouse, Impala, Kafka, NiFi, Superset, Airflow, Jupyter и питон-песочница.
+Локальный стенд для работы с Apache Iceberg. В первом примере Spark читает 100 000 продаж из Greenplum и записывает выручку по регионам и товарам в Iceberg. Затем можно открыть эту же таблицу в Impala и ClickHouse и сравнить суммы с источником.
 
-Вся папка самодостаточная: скопируй на другую машину — заведётся без доустановки.
+Для первой загрузки достаточно базового набора сервисов. В него входят Greenplum, Spark 3.5.5 с Iceberg 1.8.1, Hive Metastore, RustFS 1.0.7 и JupyterLab. Остальные сервисы подключаются через профили Docker Compose.
 
-## С чего начать
+[Запуск](#запуск) · [Профили](#профили) · [Подключения](#подключения) · [Ноутбуки](#ноутбуки) · [Kafka и NiFi](#kafka-и-nifi) · [Airflow](#airflow) · [Обновление](#обновление) · [Диагностика](#диагностика)
 
-```bash
-cp .env.example .env          # уже скопировано
-make up                       # ядро: MinIO, HMS, Spark, Greenplum
-make urls                     # куда тыкать в браузере
-make up-full                  # все профили разом (нужно ~10 ГБ RAM, см. «Сколько ест памяти»)
-make down                     # выключить
-make down-v                   # выключить и стереть данные подчистую
+## Запуск
+
+Понадобятся компьютер x86-64, Docker Engine 28+ с Linux-контейнерами, BuildKit и Docker Compose v2.24+ или v5. Рекомендуем выделить Docker от 8 ГБ памяти для базового запуска и от 16 ГБ для полного стенда. При первой сборке Docker скачает несколько гигабайт образов и зависимостей. Python, Java и Make на хосте для запуска не нужны.
+
+> Стенд рассчитан на локальные эксперименты. Порты привязаны к `127.0.0.1`, в шаблоне указаны учебные пароли, Jupyter работает без токена. Не открывайте доступ из сети и не загружайте реальные данные.
+
+Клонируйте репозиторий или распакуйте ZIP. Откройте терминал в папке с [docker-compose.yml](docker-compose.yml). Если у вас уже есть стенд с данными, сначала прочитайте [раздел об обновлении](#обновление).
+
+### Подготовьте `.env`
+
+**Windows, PowerShell.** Запустите Docker Desktop с WSL2 в режиме Linux containers. Оставьте `NOTEBOOK_UID` и `NOTEBOOK_GID` из шаблона.
+
+```powershell
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Просто `make` покажет весь список команд.
+**Windows, терминал WSL2.** Включите интеграцию Docker Desktop с вашим дистрибутивом. Сохраните проект в файловой системе Linux, например в `~/labs`, и выполните команду для Linux в терминале WSL2.
 
-Версии всех образов запинены в `.env.example` (блок «Версии образов» внизу файла), включая `spark-iceberg:3.5.5_1.8.1` — от него зависят версии `--packages` в DAG'ах и ноутбуках. Обновление стека — осознанная правка тега, а не сюрприз от `latest`.
+**Linux и WSL2.** Запустите команду от имени владельца папки `notebooks/`. Команда подставит его UID и GID, чтобы после сохранения в Jupyter файлы можно было редактировать на хосте.
 
-## Как оно устроено
-
-```
- Greenplum ──(JDBC)──┐
-                     ▼
-              Spark + Iceberg ──(пишет Parquet)──► MinIO (s3a://warehouse)
-                     │                                   ▲
-                     └──(регистрирует таблицы)──► Hive Metastore ◄── Impala (читает те же таблицы)
-                                                         ▲
-                                              ClickHouse ─┘ (s3()/icebergS3() прямо из MinIO)
-
- Kafka ──(события)──► Spark Streaming ──► Iceberg
-        └──────────► ClickHouse (ENGINE=Kafka → MergeTree)
-        └──────────► NiFi ──► MinIO (сырые JSON)
-
- Airflow ── гоняет ETL, стриминг-микробатчи и медальон-пайплайн (DAG'и ниже)
+```sh
+if [ ! -f .env ]; then
+  sed -e "s/^NOTEBOOK_UID=.*/NOTEBOOK_UID=$(id -u)/" \
+      -e "s/^NOTEBOOK_GID=.*/NOTEBOOK_GID=$(id -g)/" .env.example > .env
+fi
 ```
 
-Ключевой узел — Hive Metastore (порт 9083). Это общий каталог: Spark туда таблицу записал — Impala её сразу видит (HMS пишет события, catalogd Impala их подхватывает за секунды). Вокруг него всё и собрано.
+Обе команды сохраняют существующий `.env`. Если файл уже есть, сверьте его с [.env.example](.env.example).
 
-Стриминговая часть — отдельная ветка: producer пишет события в Kafka, дальше их разбирают независимые консьюмеры — Spark Structured Streaming (в Iceberg), ClickHouse (`ENGINE = Kafka` + materialized view) и NiFi (сырые JSON в MinIO).
+### Запустите базовые сервисы
 
-## Что поднимать
+Дальше команды одинаковы для PowerShell, WSL2 и Linux.
 
-`docker compose up` (он же `make up`) поднимает только ядро: `minio`, `hive-metastore`, `spark-iceberg`, `greenplum` плюс служебный `mc-init` (создаёт бакет и выходит). Всё тяжёлое спрятано за профилями и включается по надобности:
-
-| Команда | Что добавится |
-|---|---|
-| `make up` | ядро |
-| `make up-clickhouse` | + ClickHouse |
-| `make up-impala` | + Impala |
-| `make up-airflow` | + Airflow |
-| `make up-python` | + питон-контейнер со всеми клиентами |
-| `make up-kafka` | + Kafka и kafka-ui |
-| `make up-nifi` | + NiFi |
-| `make up-superset` | + Superset |
-| `make up-full` | всё сразу *(в 8 ГБ Docker уже не влезает — см. раздел про память)* |
-
-Профили дружат между собой, так что набор собирается под себя: `docker compose --profile clickhouse --profile airflow up -d`.
-
-## Куда тыкать
-
-| Сервис | Адрес | Логин |
-|---|---|---|
-| MinIO console | http://localhost:9001 | `minioadmin` / `minioadmin` |
-| MinIO S3 API | http://localhost:9000 | — |
-| **Spark Master UI** | http://localhost:8080 | — |
-| **Spark Application UI** | http://localhost:4040 | — *(пока крутится job)* |
-| **Spark History Server** | http://localhost:18080 | — |
-| Jupyter | http://localhost:8888 | без токена |
-| Greenplum | `localhost:5432` | `gpadmin` / `gpadmin` |
-| ClickHouse (play) | http://localhost:8123/play | `default` / `clickhouse` |
-| ClickHouse native | `localhost:9100` | *(9000 отдали MinIO)* |
-| Impala web UI | http://localhost:25000 | — |
-| Impala HS2 | `localhost:21050` | — |
-| Airflow | http://localhost:8081 | `airflow` / `airflow` *(8080 занял Spark)* |
-| Kafka UI | http://localhost:8082 | — |
-| Kafka broker (с хоста) | `localhost:29092` | *(изнутри сети: `kafka:9092`)* |
-| NiFi | https://localhost:8443/nifi | `nifi` / `nifinifinifi` *(self-signed, браузер предупредит)* |
-| Superset | http://localhost:8089 | `admin` / `admin` |
-
-То же самое печатает `make urls`.
-
-## Как подключаться
-
-### Из IDE (DBeaver, DataGrip и прочие)
-
-Все движки торчат наружу обычными портами, так что подключение — как к любой базе:
-
-| Движок | Драйвер в DBeaver | Параметры |
-|---|---|---|
-| Greenplum | **Greenplum** (или PostgreSQL) | `localhost:5432`, база `gpadmin`, `gpadmin`/`gpadmin` |
-| ClickHouse | **ClickHouse** | `localhost:8123`, `default`/`clickhouse` |
-| Impala | **Apache Impala** | `localhost:21050`, без аутентификации (No Auth / NOSASL) |
-
-Через Impala из IDE видны все Iceberg-таблицы — это самый «обычный SQL» способ
-ходить по лейкхаусу. Greenplum-драйвер покажет и план MPP-запроса (`EXPLAIN`).
-Драйверы DBeaver скачивает сам при первом подключении.
-
-### Jupyter
-
-Встроен в spark-iceberg и уже работает: http://localhost:8888 (без токена).
-PySpark-сессия с Iceberg-каталогом доступна из любой клетки, ноутбуки лежат
-в `notebooks/` (примонтированы внутрь). Список — ниже.
-
-### Из Python
-
-Два пути:
-
-**С хоста** — ставь клиенты себе и ходи на localhost-порты:
-```python
-pip install psycopg2-binary clickhouse-connect impyla "pyiceberg[hive,pandas]" boto3
-
-psycopg2.connect("postgresql://gpadmin:gpadmin@localhost:5432/gpadmin")        # Greenplum
-clickhouse_connect.get_client(host="localhost", port=8123, password="clickhouse")
-impala.dbapi.connect(host="localhost", port=21050, auth_mechanism="NOSASL")    # Impala
-# pyiceberg: uri="thrift://localhost:9083", s3.endpoint="http://localhost:9000"
+```sh
+docker compose config -q
+docker compose up -d --build
+docker compose ps -a
 ```
 
-**Из контейнера `python`** (профиль `python`) — клиенты уже вшиты в образ, адреса
-внутренние (`greenplum`, `clickhouse`, `impalad`, `hive-metastore`, `minio`):
-```bash
-make py-run       # scripts/query_all.py: один скрипт обходит все движки
-make py           # REPL
+Дождитесь статуса `healthy` у `greenplum`, `rustfs` и `hive-metastore`. Контейнер `spark-iceberg` должен работать, а `s3-init` завершиться с кодом 0. Он создаёт бакет и готовит конфигурацию для клиентов S3.
+
+### Загрузите продажи
+
+На чистом стенде создайте базу `gpadmin` и таблицу `sales`. **Повторный запуск этой команды удалит таблицу и сгенерирует продажи заново.**
+
+```sh
+docker compose exec -T -u gpadmin greenplum bash /init/bootstrap.sh
 ```
 
-### Из консоли
+В конце появится распределение строк по четырём сегментам Greenplum. Запустите [задание Spark](jobs/gp_to_iceberg.py), чтобы собрать агрегат. Чтобы пересчитать агрегат на тех же данных, повторяйте только эту команду.
 
-```bash
-make psql-gp          # psql в Greenplum
-make spark-sql        # Spark SQL с Iceberg-каталогом hive
-make clickhouse-cli   # clickhouse-client
-make impala-shell     # impala-shell (отдельный client-образ)
+```sh
+docker compose exec -T spark-iceberg spark-submit /home/iceberg/jobs/gp_to_iceberg.py
 ```
 
-## Про железо
+В выводе Spark появится `прочитано строк из Greenplum.sales: 100000`, а затем четыре строки с колонками `region`, `product` и `total_amount`. В [генераторе продаж](init/greenplum/init.sql) каждому из четырёх регионов соответствует ровно один товар. Поэтому число строк в агрегате всегда одно и то же, а суммы при каждой генерации разные.
 
-Образы прибиты к `platform: linux/amd64` (меняется через `PLATFORM` в `.env`). Расклад такой:
+Теперь можно открыть [JupyterLab](http://localhost:8888) и начать с [00_quickstart](notebooks/00_quickstart.ipynb) или [сверить выручку в трёх движках](#сверка-выручки).
 
-- **Linux x86_64 или Intel Mac** — всё родное, эмуляции ноль.
-- **Apple Silicon** — Impala, Greenplum и остальные x86-образы идут через эмуляцию (Rosetta/qemu): работает, но медленнее. В Docker Desktop включи *Use Rosetta for x86/amd64 emulation*.
+### Остановка
 
-Чтобы одна и та же папка одинаково заводилась на разных машинах, `linux/amd64` лучше оставить как есть — в этом и переносимость.
-
-### Сколько ест памяти
-
-Замеры на живом стеке (Rosetta, `docker stats`), округлённо:
-
-| Что запущено | RAM |
-|---|---|
-| ядро (MinIO, HMS, Spark, Greenplum) | ~2.7 ГБ |
-| + ClickHouse | +0.5–1 ГБ |
-| + Impala (3 демона) | +1.5 ГБ |
-| + Airflow (db + webserver + scheduler) | +1.6 ГБ |
-| + Kafka + kafka-ui | +1 ГБ |
-| + NiFi | +1.3–1.5 ГБ |
-| + Superset | +1 ГБ |
-| всё (`full`) | ~9–10 ГБ |
-
-Плюс пики: `spark-submit` на время джобы добавляет 0.5–1 ГБ. На лимите Docker ~8 ГБ `full` целиком уже **не помещается** — поднимай профили под текущую задачу, лишнее гаси `docker compose stop <сервис>`.
-
-> ⚠️ Проверено вживую: при выходе за лимит Docker **OOM-убивает контейнеры** (exit 137; первыми обычно гибнут `hive-metastore`, `clickhouse`, `impala-catalog`). Если сервис внезапно `Exited (137)` — это нехватка RAM, а не баг конфига: подними меньше профилей или дай Docker больше памяти.
-
-## Что попробовать
-
-**Spark + Iceberg (это уже в ядре):**
-```bash
-make spark-sql
-# дальше в шелле:
-#   CREATE DATABASE hive.demo;
-#   CREATE TABLE hive.demo.t (id bigint) USING iceberg;
-#   INSERT INTO hive.demo.t VALUES (1),(2);
-#   SELECT * FROM hive.demo.t;
-```
-То же самое, но интерактивно и с графиками — в Jupyter на http://localhost:8888, ноутбук `00_quickstart.ipynb`.
-
-**Greenplum и как он раскидывает данные по сегментам:**
-```bash
-make gp-init      # зальёт таблицу sales: 100k строк, DISTRIBUTED BY id
-make psql-gp
-# SELECT gp_segment_id, count(*) FROM sales GROUP BY 1 ORDER BY 1;
-```
-Последняя строчка и показывает MPP вживую — видно, как строки разъехались по сегментам.
-
-**Перелить из Greenplum в Iceberg (целиком внутри Spark, интернет не нужен):**
-```bash
-make gp-init
-make spark-demo   # запустит jobs/gp_to_iceberg.py → таблица hive.analytics.sales_by_region_product
+```sh
+docker compose --profile full down
 ```
 
-**Та же таблица, но уже глазами Impala:**
-```bash
-make impala-shell
-# SHOW DATABASES;  SELECT * FROM analytics.sales_by_region_product;
-# INSERT INTO analytics.sales_by_region_product VALUES (...);  -- запись тоже работает
-```
-`INVALIDATE METADATA` обычно не нужна: catalogd подхватывает изменения от Spark через event polling за пару секунд. Если таблица «не видна» сразу после создания — подожди секунду-другую или дёрни `INVALIDATE METADATA` вручную, это безвредно.
+Команда остановит и базовые, и дополнительные сервисы. Именованные тома сохранятся. Флаг `-v` удаляет их вместе с данными.
 
-**ClickHouse читает MinIO напрямую, без всякого Spark:**
-```bash
-make clickhouse-cli
-# SELECT * FROM s3(minio, filename='analytics/.../*.parquet', format='Parquet') LIMIT 10;
-```
-Коллекция `minio` (с эндпоинтом и ключами) уже прописана в `conf/clickhouse/config.d/s3.xml`, так что руками ничего вбивать не нужно.
+## Профили
 
-**Kafka: события → Iceberg (профиль `kafka`):**
-```bash
-make up-kafka
-docker compose exec python python scripts/kafka_produce_sales.py 1000   # 1000 событий в топик
-docker compose exec spark-iceberg spark-submit \
-  --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.5 \
-  /home/iceberg/jobs/kafka_to_iceberg.py                                # дочитать бэклог в Iceberg
-```
-Джоба со `trigger(availableNow)` каждый запуск забирает только новые события (checkpoint на S3) — повторный прогон не создаст дублей. Топики и consumer-группы видны в kafka-ui: http://localhost:8082. Интерактивная версия с ClickHouse-консьюмером — ноутбук `07_kafka`.
+Профили можно включать и после запуска базовых сервисов. Например, для сверки выручки понадобятся Impala и ClickHouse.
 
-**NiFi: визуальный поток Kafka → MinIO (профиль `nifi`):**
-```bash
-make up-nifi                                # стартует несколько минут
-python3 scripts/nifi_provision_flow.py     # соберёт и запустит flow через REST API
+```sh
+docker compose --profile impala --profile clickhouse up -d --build
+```
+
+| Задача | Команда |
+| --- | --- |
+| Запустить скрипты из `scripts/` | `docker compose --profile python up -d --build` |
+| Отправить события в Kafka из Python | `docker compose --profile kafka --profile python up -d --build` |
+| Сохранить события Kafka в RustFS через NiFi | `docker compose --profile nifi --profile kafka --profile python up -d --build` |
+| Открыть Greenplum и ClickHouse в Superset | `docker compose --profile superset --profile clickhouse up -d --build` |
+| Запустить сверку в Airflow | `docker compose --profile airflow --profile impala --profile clickhouse up -d --build` |
+| Поднять весь стенд | `docker compose --profile full up -d --build` |
+
+В профиле `full` 20 сервисов. Когда стенд готов, 17 контейнеров работают, а `s3-init`, `airflow-init` и `superset-init` завершаются с кодом 0.
+
+Если установлен GNU Make, список сокращённых команд доступен через `make help`, а адреса с учётом ваших портов покажет `make urls`.
+
+## Подключения
+
+Адреса ниже соответствуют [.env.example](.env.example). Для входа используйте значения из своего `.env`.
+
+| Сервис | Адрес на хосте | Настройки |
+| --- | --- | --- |
+| JupyterLab | [localhost:8888](http://localhost:8888) | Без токена |
+| RustFS | [Консоль](http://localhost:9001) · [S3 API](http://localhost:9000) | `S3_ACCESS_KEY` и `S3_SECRET_KEY` |
+| Spark | [Master](http://localhost:8080) · [Приложение](http://localhost:4040) · [История](http://localhost:18080) | Порт 4040 доступен во время работы приложения |
+| Greenplum | `localhost:5432` | Драйвер Greenplum или PostgreSQL, база `gpadmin`, `GP_USER` и `GP_PASSWORD` |
+| Hive Metastore | `thrift://localhost:9083` | Каталог Iceberg |
+| Impala | [Веб-интерфейс](http://localhost:25000) · `localhost:21050` для SQL | Драйвер Impala, режим `NOSASL` |
+| ClickHouse | [SQL-консоль](http://localhost:8123/play) · `localhost:9100` для native-клиента | `CLICKHOUSE_USER` и `CLICKHOUSE_PASSWORD` |
+| Kafka | [Kafka UI](http://localhost:8082) · `localhost:29092` для клиентов | Из контейнеров подключайтесь к `kafka:9092` |
+| NiFi | [localhost:8443/nifi](https://localhost:8443/nifi) | `NIFI_USER` и `NIFI_PASSWORD`, самоподписанный сертификат |
+| Airflow | [localhost:8081](http://localhost:8081) | `AIRFLOW_ADMIN_USER` и `AIRFLOW_ADMIN_PASSWORD` |
+| Superset | [localhost:8089](http://localhost:8089) | `SUPERSET_ADMIN_USER` и `SUPERSET_ADMIN_PASSWORD` |
+
+В Superset 6.1.0 подключения к Greenplum и ClickHouse создаются при первом запуске. Откройте SQL Lab и выберите нужную базу.
+
+Для проверки клиентов Python включите профиль `python` и выполните `docker compose exec python python scripts/query_all.py`. [Скрипт](scripts/query_all.py) проверяет Greenplum, ClickHouse, Impala и каталог Iceberg. Если какой-то запрос не прошёл, в выводе будет строка `пропущено` с причиной.
+
+### Сверка выручки
+
+Spark хранит файлы таблицы в RustFS и регистрирует её в Hive Metastore. Impala находит таблицу через этот каталог. ClickHouse читает метаданные Iceberg напрямую из RustFS. Сравните результаты трёх запросов после [загрузки продаж](#загрузите-продажи).
+
+**Greenplum** – сумма всех продаж в исходной таблице.
+
+```sql
+SELECT sum(amount) FROM sales;
+```
+
+**Impala** – сумма четырёх строк агрегата, который записал Spark.
+
+```sql
+SELECT sum(total_amount) FROM analytics.sales_by_region_product;
+```
+
+**ClickHouse** – тот же агрегат через коллекцию `lake`, которую настраивает `s3-init`.
+
+```sql
+SELECT sum(total_amount)
+FROM icebergS3(lake, filename='analytics.db/sales_by_region_product');
+```
+
+Все три суммы должны совпасть. Для сверки важен текущий снимок Iceberg. Если просто прочитать все Parquet-файлы из `data/`, в выборку могут попасть и старые версии строк.
+
+<details>
+<summary>Как открыть SQL-клиенты из терминала</summary>
+
+Запускайте команды по одной. В каждой откроется интерактивная сессия.
+
+```sh
+docker compose exec -u gpadmin greenplum bash -lc 'source /usr/local/gpdb/greenplum_path.sh && psql -U gpadmin -d gpadmin'
+docker run --rm -it --network datastack-rustfs apache/impala:4.4.1-impala_quickstart_client impala-shell -i impalad
+docker compose exec clickhouse clickhouse-client
+```
+
+В команде для Impala укажите имя сети своего проекта после `--network`. По умолчанию оно совпадает с `COMPOSE_PROJECT_NAME`. Если запускали Compose с `-p`, используйте имя из этого параметра.
+
+</details>
+
+## Ноутбуки
+
+Файлы из [notebooks/](notebooks/) открываются в [JupyterLab](http://localhost:8888). Клиенты Python и коннектор Kafka уже есть в образе Spark. В последнем столбце указаны профили, которые нужно добавить к базовому стенду.
+
+| Ноутбук | Что попробовать | Профили |
+| --- | --- | --- |
+| [00_quickstart](notebooks/00_quickstart.ipynb) | Изменить схему таблицы, выполнить `MERGE` и прочитать старый снимок | Базовый стенд |
+| [01_greenplum](notebooks/01_greenplum.ipynb) | Сравнить распределение по ключу и репликацию, найти `Motion` в плане запроса | Базовый стенд |
+| [02_clickhouse](notebooks/02_clickhouse.ipynb) | Прочитать Greenplum, затем сравнить `s3()` и `icebergS3()` | `clickhouse` |
+| [03_impala](notebooks/03_impala.ipynb) | Вставить и удалить строки, посмотреть историю снимков | `impala` |
+| [04_pyiceberg](notebooks/04_pyiceberg.ipynb) | Прочитать и изменить таблицу из Python без запуска Spark | Базовый стенд |
+| [05_iceberg_maintenance](notebooks/05_iceberg_maintenance.ipynb) | Объединить мелкие файлы и очистить историю снимков | Базовый стенд |
+| [06_rustfs_s3](notebooks/06_rustfs_s3.ipynb) | Изучить `metadata.json` и создать временную ссылку на объект | Базовый стенд |
+| [07_kafka](notebooks/07_kafka.ipynb) | Прочитать события из одного топика через Spark и ClickHouse | `kafka` и `clickhouse` |
+| [10_end_to_end](notebooks/10_end_to_end.ipynb) | Сверить выручку в Greenplum, Spark, Impala и ClickHouse | `impala` и `clickhouse` |
+
+Для ноутбуков 01–04, 06 и 10 сначала [загрузите продажи](#загрузите-продажи). Ноутбуки 03 и 04 меняют таблицу с агрегатами. Перед очередной сверкой пересоберите её заданием `gp_to_iceberg.py`. Заново генерировать продажи в Greenplum для этого не нужно.
+
+## Kafka и NiFi
+
+В обоих примерах используется топик `sales_events`. Spark и NiFi читают его независимо.
+
+### Запись в Iceberg
+
+Запустите профили `kafka` и `python`. Дождитесь готовности брокера и отправьте 1000 событий.
+
+```sh
+docker compose exec python python scripts/kafka_produce_sales.py 1000
+docker compose exec spark-iceberg spark-submit /home/iceberg/jobs/kafka_to_iceberg.py
+```
+
+[Задание Spark](jobs/kafka_to_iceberg.py) записывает доступные события в `hive.analytics.sales_events` и завершается. Позиция чтения хранится в RustFS в `_checkpoints/sales_events`. Повторный запуск продолжит с этой позиции. Это задание, ноутбук 07 и DAG `kafka_pipeline` используют один checkpoint. Запускайте их по очереди.
+
+### Сохранение исходных JSON в RustFS
+
+Добавьте профиль `nifi` к `kafka` и `python`. Когда откроется [интерфейс NiFi](https://localhost:8443/nifi), создайте группу процессоров и отправьте ещё 300 событий.
+
+```sh
+docker compose exec python python scripts/nifi_provision_flow.py
 docker compose exec python python scripts/kafka_produce_sales.py 300
 ```
-Скрипт создаёт process group `kafka_to_minio`: ConsumeKafka (топик `sales_events`) → MergeContent (склейка в пачки по 100) → PutS3Object (`warehouse/nifi-landing/`). Через полминуты файлы видны в MinIO console (бакет `warehouse`, папка `nifi-landing/`). Смотреть и редактировать поток — в UI: https://localhost:8443/nifi (`nifi`/`nifinifinifi`, self-signed сертификат). Тот же flow лежит в `flows/nifi/kafka_to_minio.json` — в UI его можно импортировать руками: перетащи на канвас Process Group → кнопка Browse у поля Name → выбери файл.
 
-**Superset (профиль `superset`)** — BI поверх стека: http://localhost:8089 (`admin`/`admin`). Подключения к ClickHouse и Greenplum создаются автоматически при первом старте — можно сразу писать запросы в SQL Lab и собирать чарты.
+В [консоли RustFS](http://localhost:9001) откройте каталог `nifi-landing/` в своём бакете (по умолчанию `warehouse`). NiFi объединяет сообщения в файлы, поэтому число объектов может быть меньше числа событий.
 
-**Airflow** живёт на http://localhost:8081. Там лежат DAG'и — кнопка Trigger нальёт Greenplum и прогонит ETL (подробнее про каждый DAG ниже, в разделе про пайплайны).
+Повторный запуск [скрипта настройки](scripts/nifi_provision_flow.py) проверяет группу `kafka_to_rustfs`, связи процессоров и настройки S3. При сбое записи `PutS3Object` возвращает данные в очередь. Если группа остановлена, проверьте очереди и службы в NiFi до перезапуска. Для ручного восстановления есть [экспорт группы](flows/nifi/kafka_to_rustfs.json).
 
-**Jupyter** встроен в spark-iceberg, http://localhost:8888. Ноутбуки — это и есть
-учебный курс по стеку, идти можно по порядку:
+## Airflow
 
-| Ноутбук | Про что | Чему учит |
-|---|---|---|
-| `00_quickstart` | Spark + Iceberg | партиционирование, INSERT, эволюция схемы, MERGE, снапшоты, time travel, метаданные файлов |
-| `01_greenplum` | MPP вживую | раскладка строк по сегментам, EXPLAIN с Motion, политики распределения (ключ vs реплика) |
-| `02_clickhouse` | ClickHouse как ридер | `postgresql()` к Greenplum, MergeTree, чтение MinIO через `s3()` и `icebergS3()` |
-| `03_impala` | Impala по Iceberg | SELECT/INSERT, `DESCRIBE HISTORY`, time travel, DELETE и его побочки |
-| `04_pyiceberg` | Iceberg без JVM | каталог из чистого Python: scan с pushdown-фильтрами, append, copy-on-write delete |
-| `05_iceberg_maintenance` | уход за таблицами | компакция, `expire_snapshots`, лечение delete-файлов (кейс ClickHouse), сироты |
-| `06_minio_s3` | что под капотом | boto3, анатомия `data/`+`metadata/`, чтение metadata.json, presigned URL |
-| `07_kafka` | стриминг | producer/consumer, Spark Structured Streaming → Iceberg (availableNow, exactly-once), ClickHouse `ENGINE=Kafka` + MV |
-| `10_end_to_end` | весь стек разом | GP → Spark → Iceberg → Impala/ClickHouse со сверкой сумм |
+Включите профиль `airflow` и подготовьте Greenplum по [инструкции выше](#загрузите-продажи). В [Airflow 3.4.1](http://localhost:8081) откройте нужный DAG, снимите его с паузы и нажмите **Trigger**. Если запущен профиль `full`, начните со `stack_healthcheck`.
 
-Клиенты ставятся прямо в первой ячейке через `!pip install`, так что один раз понадобится интернет.
-Все ячейки прогнаны вживую — должны работать как есть.
+| DAG | Что делает | Дополнительно к `airflow` |
+| --- | --- | --- |
+| [stack_healthcheck](dags/stack_healthcheck.py) | Проверяет RustFS, Greenplum, Hive Metastore, ClickHouse и Impala отдельными задачами | `clickhouse` и `impala` |
+| [gp_to_iceberg_etl](dags/gp_to_iceberg_etl.py) | Заполняет пустую таблицу продаж и запускает агрегацию Spark | – |
+| [e2e_pipeline_test](dags/e2e_pipeline_test.py) | Сравнивает суммы в Greenplum, Impala и ClickHouse. ClickHouse читает и источник, и Iceberg | `clickhouse` и `impala` |
+| [kafka_pipeline](dags/kafka_pipeline.py) | Отправляет 500 событий и проверяет, что каждая подтверждённая пара `(partition, offset)` встретилась в Iceberg ровно один раз | `kafka` и `impala` |
+| [sales_medallion](dags/sales_medallion.py) | Собирает помесячные витрины, проверяет их и публикует в ClickHouse | `clickhouse` |
+| [airflow_patterns](dags/airflow_patterns.py) | Показывает работу сенсора, XCom, ветвления и повторных попыток на данных продаж | Готовый агрегат в RustFS |
 
-**Питон-песочница (профиль `python`)** — отдельный контейнер, где клиенты ко всем движкам уже вшиты в образ:
-```bash
-make up-python    # соберёт datastack-python и поднимет
-make py-run       # scripts/query_all.py: один питон обходит GP, ClickHouse, Impala и Iceberg
-make py           # просто REPL
-make py-sh        # bash внутри
-```
-Свои скрипты — в `scripts/`, папка примонтирована в `/work/scripts`.
+В `airflow_patterns` одна задача специально падает при первой попытке. Через 10 секунд Airflow повторяет её. Учитывайте также, что этот DAG запускается ежедневно, пока он снят с паузы.
 
-## Пайплайны в Airflow
+### Как обновляются витрины
 
-В `dags/` шесть DAG'ов — пять про данные, один про сам Airflow. Общее (фабрика spark-submit тасок, seed Greenplum) вынесено в `dags/lib/`:
+DAG `sales_medallion` работает и без Kafka. Если `analytics.sales_events` ещё нет, в обработку попадут только продажи из Greenplum.
 
-- **`stack_healthcheck`** — дёргает каждый движок (MinIO, Greenplum, HMS, ClickHouse, Impala) параллельно и падает, если кто-то не отвечает. Прогоняй первым после подъёма стека.
-- **`gp_to_iceberg_etl`** — базовый ETL: налить Greenplum → `spark-submit` → Iceberg. Минимальный пример оркестрации Spark из Airflow.
-- **`e2e_pipeline_test`** — сквозной тест: GP → Iceberg → чтение из Impala и ClickHouse (тот в двух ролях — сверяет и источник через `postgresql()`, и сам Iceberg через `icebergS3()`). Суммы сходятся — зелёный, разъехались — красный.
-- **`kafka_pipeline`** — стриминг микробатчами: налить событий в топик → `spark-submit` стриминг-джобы (`availableNow`) → сверка «сообщений в топике == строк в Iceberg» через Impala. Требует профили `kafka` и `impala`.
-- **`sales_medallion`** — медальон-пайплайн целиком (см. следующий раздел).
-- **`airflow_patterns`** — учебный, про паттерны самого Airflow на живом стеке: расписание с `catchup`, сенсор (`mode='reschedule'`), XCom, dynamic task mapping (задача на каждый регион из Greenplum), TaskGroup, ветвление `@task.branch`, retries (одна задача нарочно падает и проходит со второй попытки), `trigger_rule` для схождения веток. Каждый паттерн помечен в коде комментарием.
+1. В `landing` попадают исходные строки из Greenplum и события, уже загруженные в Iceberg.
+2. В `core.sales` остаётся последняя запись для каждой пары `(_source, id)`. При одинаковом времени события Kafka сначала сравниваются номера партиций, затем смещения. Приоритет у большего значения. Строки без `id` сохраняются как невалидные.
+3. В `mart` рассчитываются месячные продажи по валидным строкам. Качество данных считается отдельно по исходным строкам, до удаления дублей. Пустой `id` учитывается в `null_id_cnt`. В `dup_id_cnt` попадают только повторы заполненных идентификаторов внутри источника и месяца.
+4. ClickHouse загружает новую версию, сверяет строки с Iceberg и проверяет суммы. Один `EXCHANGE TABLES` переключает сразу три представления в `analytics_mart` – `sales_by_region_product_monthly`, `sales_monthly` и `sales_quality`. Если загрузка или проверка прервётся, читателям останется доступна прежняя версия.
 
-Запуск — кнопкой Trigger в UI либо `docker compose exec airflow-scheduler airflow dags trigger <dag_id>`.
+Чтобы увидеть дубли, дважды запустите `kafka_pipeline`, затем `sales_medallion`. Генератор в каждой партии снова нумерует события с единицы. Проверьте `dup_id_cnt` в `analytics_mart.sales_quality` за тот же месяц.
 
-Все spark-таски всех DAG'ов сидят в pool'е **`spark_pool` (1 слот, создаётся при инициализации)**: две параллельные spark-джобы на одной машине — почти гарантированный OOM, поэтому вторая честно ждёт в queued. Это же стандартный прод-приём для дросселирования доступа к общему ресурсу.
+**Откат публикации.** Поставьте `sales_medallion` на паузу и дождитесь завершения текущего запуска. Если уже было хотя бы две успешные публикации, эта команда вернёт предыдущую версию.
 
-## Медальон: landing → core → mart → ClickHouse
-
-DAG `sales_medallion` собирает классическую слоёную архитектуру поверх стека — то, как пайплайны устроены в реальных хранилищах:
-
-```
-seed_greenplum → landing_from_gp ─┐
-landing_from_kafka ───────────────┴→ core_build → mart_build → mart_quality
-                                      → publish_clickhouse → verify_publish
+```sh
+docker compose exec -T clickhouse clickhouse-client --multiquery --queries-file /ddl/clickhouse_rollback.sql
 ```
 
-| Слой | Таблицы | Что происходит |
-|---|---|---|
-| **landing** | `hive.landing.sales`, `hive.landing.sales_events` | сырьё 1:1 из Greenplum и Kafka-ингеста + служебные `_loaded_at`/`_source`; никакой чистки |
-| **core** | `hive.core.sales` | единая схема двух источников, дедуп по `(_source, id)` (свежий `_loaded_at` выигрывает), флаг `is_valid` — невалидное не выкидывается, а помечается |
-| **mart** | `hive.mart.sales_by_region_product_monthly`, `hive.mart.sales_monthly` | месячные агрегаты по `is_valid`-строкам |
-| **mart (DQ)** | `hive.mart.sales_quality` | качество **сырья** (до дедупа): null'ы, дубли id, amount вне диапазона — по источникам и месяцам |
-| **publish** | ClickHouse `analytics_mart.*` (MergeTree) | копия витрин для BI: дашборды крутятся по CH и не дёргают Spark; CH сам читает parquet витрин из MinIO через `icebergS3()` |
+Повторный вызов вернёт последнюю версию. Старые версии и незавершённые загрузки занимают место до явной очистки. [clickhouse_down.sql](ddl/clickhouse_down.sql) удаляет весь слой публикации вместе с историей.
 
-`verify_publish` в конце сверяет цепочку целиком: MergeTree == витрины в Iceberg, витрина == core по greenplum-ветке, и всё это ≤ суммы источника.
+## Обновление
 
-Работает и без Kafka: нет `analytics.sales_events` — landing-таблица создаётся пустой, пайплайн едет по greenplum-ветке. А с Kafka витрина качества показывает живые дубли: producer каждый запуск генерит id 1..N, дедуп в core их схлопывает, `dup_id_cnt` — показывает.
+По умолчанию Compose создаёт проект `datastack-rustfs` с отдельными томами. Если у вас есть прежняя установка, остановите запись, сохраните копии настроек, томов и метаданных и освободите занятые порты. Для учебных данных проще запустить новый стенд и [загрузить продажи](#загрузите-продажи) заново.
 
-Джобы слоёв — отдельные файлы `jobs/sales__*.py` (общий SparkSession-конфиг — в `jobs/lib/session.py`), каждую можно гонять руками без Airflow. DDL publish-слоя продублирован в `ddl/clickhouse_up.sql` / `clickhouse_down.sql` (`make ddl-ch-up` / `ddl-ch-down`), но DAG зелёный и без них — таска создаёт таблицы сама.
+Если данные нужно сохранить, перенесите объекты через S3 API, сохранив имя бакета и пути. Сверьте количество объектов, размеры и контрольные суммы. Не подключайте к RustFS каталог данных другого S3-сервера. Для Iceberg понадобится согласованная копия каталога Hive Metastore. Для Kafka проверьте соответствие checkpoint, топика и смещений. Миграции Airflow и Superset сначала проверьте на копиях баз.
 
-## Известные грабли
+Старые тома оставьте до конца проверки. Для возврата остановите новый проект и запустите прежний с исходными настройками и томами.
 
-Это учебный стенд, не прод. Ядровой путь прогнан вживую и работает: Greenplum (4 сегмента) → Spark по JDBC → Iceberg в MinIO через Hive Metastore → чтение обратно. Несколько вещей, которые стоит знать:
+### Настройки RustFS
 
-- **Jar'ы для S3 берутся через `fetch-jars`** (его дёргает любой `make up*`). Скачиваются: `postgresql` (для чтения Greenplum из Spark по JDBC) и `hadoop-aws` + `aws-java-sdk-bundle` (s3a-коннектор для Spark — в образе его нет, только iceberg-aws-bundle). Один раз нужен интернет; `aws-java-sdk-bundle` весит ~280 МБ.
-- **HMS — CDP-флейвор, и это принципиально.** Метастор — `apache/impala:*-impala_quickstart_hms` (Hive 3.1.3000, тот же код, что в клиенте Impala). С vanilla `apache/hive` data-запросы Impala по Iceberg падают `access type is: NONE` ([IMPALA-10792](https://issues.apache.org/jira/browse/IMPALA-10792)): на 4.0.0 — accessType NONE, на 3.1.3 каталог вообще не инициализируется (`Invalid method name: get_dataconnectors`). Перепробовано всё конфигурируемое — лечится только сменой образа. База метастора — встроенный Derby в volume `hms-data` (как в апстримном quickstart), отдельный Postgres не нужен. s3a-классы включаются флагом `HADOOP_OPTIONAL_TOOLS=hadoop-aws`; конфиг — `conf/hms-cdp/`. Один volume смонтирован сразу в `/var/lib/hive` и `/user/hive/warehouse` — это трюк апстрима с наследованием прав, не убирай один из mount'ов.
-- **Event polling включён.** В `conf/hms-cdp/hive-site.xml` явно задан `metastore.transactional.event.listeners=DbNotificationListener` — без него HMS не пишет события и Impala не видит новые таблицы Spark без `INVALIDATE METADATA`. С ним catalogd (`-hms_event_polling_interval_s=1`) подхватывает изменения за секунды.
-- **Greenplum.** Дефолтная база у образа — `postgres`; `make gp-init` сам заводит базу `gpadmin` и наливает демо-таблицу. Бинарники GP не в общем PATH — все обращения идут через `bash -lc` с `greenplum_path.sh` (учтено в Makefile и healthcheck). Первый старт кластера на 4 сегмента долгий — `start_period` healthcheck это закладывает.
-- **Airflow → Spark.** airflow-образ кастомный (`airflow/Dockerfile`: apache/airflow + JRE 17 + клиенты движков) — без Java `spark-submit` не работает. DAG `gp_to_iceberg_etl` тянет джарники через `--packages` (Ivy) → на первом прогоне нужен интернет, и нужно достаточно RAM (иначе OOM посреди job). Без сети тот же ETL гоняется внутри Spark: `make spark-demo`. `stack_healthcheck` от этого не зависит и проходит всегда.
-- **Kafka: два адреса брокера.** Изнутри docker-сети — `kafka:9092`, с хоста — `localhost:29092`. Это не дубль, а два advertised-listener'а: клиент получает от брокера адрес «куда ходить дальше», и для контейнеров и хоста он обязан быть разным. Подключился с хоста на 9092 и получил странные ошибки соединения — ты попал в чужой listener.
-- **Версия коннектора Spark↔Kafka = версии Spark.** `spark-sql-kafka-0-10_2.12:3.5.5` соответствует Spark 3.5.5 из образа (`SPARK_ICEBERG_TAG` в `.env`). Обновишь тег — поменяй версии пакетов в `dags/lib/spark_task.py`, докстринге `jobs/kafka_to_iceberg.py` и ноутбуке 07.
-- **NiFi тяжёлый и не быстрый.** Под Rosetta стартует несколько минут (healthcheck это закладывает), ест ~1.3–1.5 ГБ. UI только HTTPS с self-signed сертификатом — предупреждение браузера нормально. Пароль в `.env` обязан быть ≥12 символов: с коротким NiFi молча сгенерирует случайный, и в UI не пустит.
-- **Superset** — метадата в SQLite внутри volume `superset-data` (для учебного стенда отдельная СУБД лишняя). Драйверы ClickHouse/Greenplum добавлены в кастомном образе (`superset/Dockerfile`). Админа и подключения к базам создаёт одноразовый `superset-init` при первом старте.
-- **Одна spark-джоба за раз.** Spark-таски Airflow дросселируются pool'ом `spark_pool` (1 слот): параллельные spark-submit на этой машине стабильно кончались OOM-каскадом. Видишь таску в queued при свободном работнике — она ждёт слот пула, это штатно. Пул создаёт `airflow-init`; если его нет (старый volume) — `docker compose up airflow-init` или `airflow pools set spark_pool 1 "..."` руками.
-- **Spark-worker выключен.** Master в `spark-iceberg` исполняет джобы сам — для учёбы хватает. В compose лежит закомментированный сервис `spark-worker` — раскомментируй при 16+ ГБ для Docker VM, получишь честный кластер в Spark Master UI. Entrypoint там задан явно не просто так: дефолтный entrypoint образа поднял бы второй master + jupyter.
+Имя бакета задаёт `WAREHOUSE_BUCKET`. Допускаются от 3 до 63 строчных латинских букв, цифр и дефисов. Первый и последний символы должны быть буквой или цифрой. Изменение переменной не переносит объекты и записи каталога.
 
-Когда что-то не поднялось — `make ps` показывает статусы, а `make logs S=hive-metastore` (вместо `hive-metastore` — нужный сервис) показывает, на чём именно споткнулось.
+Адрес внутри сети Docker – `http://rustfs:9000`. Для смены портов на хосте задайте `S3_API_PORT` и `S3_CONSOLE_PORT`. [Инициализатор](init/s3/setup.py) создаёт конфигурацию Hive Metastore, Impala и ClickHouse из параметров `.env`.
 
-## Что где лежит
+Чтобы сменить ключи, остановите запись и выполните `docker compose --profile full down` без `-v`. Обновите `S3_ACCESS_KEY` и `S3_SECRET_KEY` в `.env`, затем запустите прежний набор профилей под тем же именем проекта. Проверьте код завершения `s3-init` и прочитайте существующую таблицу. Если используете NiFi, повторите проверку группы и отправьте тестовую партию.
 
-```
-data-lakehouse-lab/
-├── docker-compose.yml      # все сервисы и профили
-├── .env / .env.example     # порты, логины, версии образов
-├── Makefile                # все ярлыки (make help)
-├── conf/                   # spark-defaults, hms-cdp (метастор), impala, clickhouse
-├── init/                   # создание бакета в minio, демо-таблица в greenplum
-├── superset/               # Dockerfile (apache/superset + драйверы CH/GP)
-├── ddl/                    # clickhouse_up/down.sql — publish-слой медальона (make ddl-ch-up)
-├── jobs/                   # gp_to_iceberg, kafka_to_iceberg, sales__* (медальон); lib/ — общий SparkSession
-├── dags/                   # 6 DAG'ов (см. «Пайплайны в Airflow»); lib/ — spark_submit_task, seed
-├── airflow/                # Dockerfile (apache/airflow + JRE + клиенты движков)
-├── python/                 # Dockerfile + requirements (образ datastack-python)
-├── scripts/                # query_all.py, kafka_produce_sales.py, nifi_provision_flow.py
-├── flows/nifi/             # экспорт NiFi-flow Kafka→MinIO (для импорта в UI)
-└── notebooks/              # 00-07 + 10_end_to_end — учебный курс, см. раздел про Jupyter
+## Диагностика
+
+```sh
+docker compose --profile full ps -a
+docker compose logs --tail 80 hive-metastore
 ```
 
-Нужен чистый лист — `make down-v`. Снесёт контейнеры вместе с данными.
+Во второй команде подставьте имя нужного сервиса из первой.
+
+- **Jupyter не сохраняет файл.** В Linux и WSL2 сравните `NOTEBOOK_UID` и `NOTEBOOK_GID` с выводом `id -u` и `id -g` для владельца папки `notebooks/`. После правки `.env` выполните `docker compose up -d --build spark-iceberg`.
+- **Impala не видит новую таблицу.** Дайте `catalogd` несколько секунд на чтение событий Hive Metastore. Если таблица по-прежнему не видна, выполните `INVALIDATE METADATA` в Impala. Настройки событий находятся в [hive-site.xml](conf/hms-cdp/hive-site.xml).
+- **Задача Spark ждёт в Airflow.** В пуле `spark_pool` один слот. Проверьте очередь командой `docker compose exec airflow-scheduler airflow pools list`. При первом запуске [spark-submit](dags/lib/spark_task.py) также скачивает JAR из Maven.
+- **Контейнер завершился с кодом 137.** Проверьте лимит памяти Docker и события OOM. Такой код возможен и при принудительной остановке. Закройте лишние ядра Jupyter и запустите только нужные профили.
+- **Скрипт не запускается после распаковки в Windows.** Проверьте, что файлы `*.sh` сохранены с окончаниями строк LF. Для запуска стенда из PowerShell устанавливать Bash не нужно.

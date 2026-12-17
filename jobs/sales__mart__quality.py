@@ -4,7 +4,7 @@
 DQ-метрики считаются по landing ДО дедупа и фильтров — иначе витрина
 показывала бы качество уже почищенных данных, а не сырья:
   rows_cnt, null_id_cnt, null_region_cnt, null_amount_cnt,
-  dup_id_cnt (строки-дубли по id внутри источника/месяца),
+  dup_id_cnt (повторы непустого id внутри источника/месяца),
   amount_out_of_range_cnt (amount <= 0 или > 1000) — по (_source, month).
 
 На демо-данных dup_id_cnt > 0 для kafka после второго прогона kafka_pipeline
@@ -42,7 +42,7 @@ df = spark.sql(
            count_if(id IS NULL)                                AS null_id_cnt,
            count_if(region IS NULL)                            AS null_region_cnt,
            count_if(amount IS NULL)                            AS null_amount_cnt,
-           count(*) - count(DISTINCT id)                       AS dup_id_cnt,
+           count(id) - count(DISTINCT id)                       AS dup_id_cnt,
            count_if(amount IS NOT NULL
                     AND (amount <= 0 OR amount > 1000))        AS amount_out_of_range_cnt,
            current_timestamp()                                 AS checked_at

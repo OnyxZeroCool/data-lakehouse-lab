@@ -13,6 +13,6 @@
   </property>
   <property>
     <name>metastore.warehouse.dir</name>
-    <value>s3a://warehouse/</value>
+    <value>s3a://{{WAREHOUSE_BUCKET}}/</value>
   </property>
 </configuration>

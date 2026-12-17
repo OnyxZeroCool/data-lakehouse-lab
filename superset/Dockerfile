@@ -1,7 +1,6 @@
-FROM apache/superset:4.1.4
-
-# Драйверы к движкам стека: ClickHouse (clickhouse-connect) и
-# Greenplum/Postgres (psycopg2). В базовом образе их нет.
+FROM apache/superset:6.1.0
 USER root
-RUN pip install --no-cache-dir clickhouse-connect psycopg2-binary
+RUN uv pip install --python /app/.venv/bin/python --no-cache \
+    clickhouse-connect==1.14.0 psycopg2-binary==2.9.13 \
+ && /app/.venv/bin/python -c "import clickhouse_connect, psycopg2"
 USER superset

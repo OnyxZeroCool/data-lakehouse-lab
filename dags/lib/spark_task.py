@@ -3,12 +3,11 @@
 SPARK_PACKAGES и bash_command в каждом DAG'е.
 
 Все spark-таски сидят в pool'е `spark_pool` (limit 1, создаётся в
-airflow-init): два параллельных spark-submit на этой машине — почти
-гарантированный OOM, поэтому вторая таска честно ждёт в queued.
+airflow-init). Последовательный запуск ограничивает потребление памяти.
 """
 from __future__ import annotations
 
-from airflow.operators.bash import BashOperator
+from airflow.providers.standard.operators.bash import BashOperator
 
 SPARK_MASTER = "spark://spark-iceberg:7077"
 

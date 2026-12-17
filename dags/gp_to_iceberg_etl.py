@@ -1,5 +1,5 @@
 """
-Демо-DAG: оркестрация ETL Greenplum → Iceberg (MinIO) средствами Airflow.
+Демо-DAG: оркестрация ETL Greenplum → Iceberg (RustFS) средствами Airflow.
 
   seed_greenplum  → spark_gp_to_iceberg
 
@@ -14,8 +14,8 @@
 from __future__ import annotations
 
 import pendulum
-from airflow.models.dag import DAG
-from airflow.operators.python import PythonOperator
+from airflow.sdk import DAG
+from airflow.providers.standard.operators.python import PythonOperator
 
 from lib.gp_seed import seed_greenplum
 from lib.spark_task import spark_submit_task

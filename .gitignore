@@ -1,4 +1,4 @@
-# jar'ы качаются через `make fetch-jars` — в репо им не место
+# JAR для Spark загружаются при сборке образа
 conf/hive/lib/*.jar
 conf/spark/jars/*.jar
 
@@ -9,5 +9,7 @@ __pycache__/
 .ipynb_checkpoints/
 
 # локальное
+.env
 .env.local
 .DS_Store
+/dist/

@@ -4,8 +4,9 @@
 Здесь сырьё двух источников приводится к единой схеме и чистится:
   - общая схема: id bigint, sale_date date (для kafka — cast(ts as date)),
     region в нижнем регистре, amount decimal(12,2);
-  - дедуп по (_source, id): из дублей выживает строка с максимальным _loaded_at
-    (producer kafka генерит id 1..N каждый запуск — дубли там норма);
+  - для Kafka выигрывает последняя версия по ts. Равенство разрешают номер
+    партиции и смещение. Для снимка GP используется дата и поля продажи.
+    Строки без id остаются отдельными, они невалидны;
   - флаг is_valid (id есть, 0 < amount <= 1000) — невалидные строки не выкидываем,
     их отфильтрует mart, а посчитает mart.sales_quality;
   - sale_month — для месячных агрегатов в mart.
@@ -32,7 +33,10 @@ df = spark.sql(
                lower(region)                 AS region,
                product,
                CAST(amount AS DECIMAL(12,2)) AS amount,
-               _source, _loaded_at
+               _source, _loaded_at,
+               CAST(sale_date AS TIMESTAMP) AS event_ts,
+               CAST(NULL AS INT) AS kafka_partition,
+               CAST(NULL AS BIGINT) AS kafka_offset
         FROM hive.landing.sales
         UNION ALL
         SELECT CAST(id AS BIGINT),
@@ -40,12 +44,17 @@ df = spark.sql(
                lower(region),
                product,
                CAST(amount AS DECIMAL(12,2)),
-               _source, _loaded_at
+               _source, _loaded_at, ts, kafka_partition, kafka_offset
         FROM hive.landing.sales_events
     ),
     dedup AS (
         SELECT *,
-               row_number() OVER (PARTITION BY _source, id ORDER BY _loaded_at DESC) AS rn
+               row_number() OVER (
+                   PARTITION BY _source, id
+                   ORDER BY event_ts DESC NULLS LAST,
+                            kafka_partition DESC NULLS LAST, kafka_offset DESC NULLS LAST,
+                            region, product, amount, _loaded_at DESC
+               ) AS rn
         FROM unified
     )
     SELECT id, sale_date, region, product, amount,
@@ -53,7 +62,7 @@ df = spark.sql(
            CAST(date_trunc('month', sale_date) AS DATE)       AS sale_month,
            _source, _loaded_at
     FROM dedup
-    WHERE rn = 1
+    WHERE id IS NULL OR rn = 1
     """
 )
 
